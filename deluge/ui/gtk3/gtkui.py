@@ -11,6 +11,7 @@ import os
 import signal
 import sys
 import time
+from contextlib import contextmanager
 
 import gi  # isort:skip (Required before Gtk import).
 
@@ -230,6 +231,8 @@ class GtkUI:
         self.daemon_bps = (0, 0, 0)
         self.rpc_stats = LoopingCall(self.log_rpc_stats)
         self.closing = False
+        self._close_lock = defer.DeferredLock()
+        self._in_close_step = False
 
         # Twisted catches signals to terminate, so have it call a pre_shutdown method.
         reactor.addSystemEventTrigger('before', 'gtkui_close', self.close)
@@ -246,14 +249,46 @@ class GtkUI:
         # Reactor is not running. Any async callbacks (Deferreds) can no longer
         # be processed from this point on.
 
+    @defer.inlineCallbacks
     def shutdown(self, *args, **kwargs):
         log.debug('GTKUI shutting down...')
         # Shutdown all components
         if client.is_standalone:
-            return component.shutdown()
+            # Stop all components before shutting them down, so their shutdown runs in
+            # a close step instead of from the callback of the last component to stop.
+            with self._close_step():
+                d = component.stop()
+            yield d
+            with self._close_step():
+                d = component.shutdown()
+            yield d
+
+    @contextmanager
+    def _close_step(self):
+        """Mark the synchronous part of a close step, see close()."""
+        self._in_close_step = True
+        try:
+            yield
+        finally:
+            self._in_close_step = False
+
+    def close(self):
+        """Close the application.
+
+        Returns:
+            Deferred: Fires once closing has finished, also when called while a close
+                is already in progress.
+        """
+        if self._in_close_step:
+            # Re-entered from a Windows message, e.g. a session end, dispatched while
+            # a close step waits on another process, such as Shell_NotifyIcon for the
+            # system tray. That step cannot continue until this returns, so waiting
+            # for the running close would hang.
+            return defer.succeed(None)
+        return self._close_lock.run(self._close)
 
     @defer.inlineCallbacks
-    def close(self):
+    def _close(self):
         if self.closing:
             return
         self.closing = True
@@ -269,7 +304,10 @@ class GtkUI:
         # to avoid hanging when quitting with SIGINT (CTRL-C).
         self.mainwindow.window.destroy()
 
-        reactor.stop()
+        # Stop the reactor in a later iteration, so its shutdown, which waits for any
+        # running thread pool jobs, is not part of closing for a Windows session end.
+        # Unlike callLater(0), callFromThread never runs in the current iteration.
+        reactor.callFromThread(reactor.stop)
 
         # Restart the application after closing if MainWindow restart attribute set.
         if component.get('MainWindow').restart:
@@ -297,9 +335,29 @@ class GtkUI:
             recv_rate,
         )
 
+    def _setup_session_end(self):
+        """Close Deluge when the Windows session ends.
+
+        Optional, so a failure is logged instead of stopping the startup.
+        """
+        try:
+            from .win32 import Win32SessionEnd, get_window_handle
+
+            # Create the native window handle when started in the tray. Realizing
+            # allocates the window size, so it must follow first_show() restoring the
+            # pane positions, otherwise their initial positions overwrite the config.
+            self.mainwindow.window.realize()
+            hwnd = get_window_handle(self.mainwindow.window.get_window())
+            Win32SessionEnd(hwnd, self.close)
+        except Exception as ex:
+            log.warning('Unable to handle Windows session end: %s', ex)
+
     def _on_reactor_start(self):
         log.debug('_on_reactor_start')
         self.mainwindow.first_show()
+
+        if windowing('win32'):
+            self._setup_session_end()
 
         if not self.config['standalone']:
             return self._start_thinclient()

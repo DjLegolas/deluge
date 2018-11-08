@@ -238,6 +238,7 @@ autodoc_mock_imports = [
     'pywintypes',
     'win32con',
     'win32event',
+    'win32gui',
     'pytest',
     'mock',
     'mako',
